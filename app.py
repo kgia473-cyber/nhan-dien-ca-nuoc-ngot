@@ -158,13 +158,41 @@ def build_llm_prompt(info: dict[str, str], user_question: str) -> str:
     )
 
 
-def ask_gemini(info: dict[str, str], user_question: str, api_key: str) -> str:
+@st.cache_data(ttl=3600)
+def discover_gemini_models(api_key: str) -> list[str]:
+    url = f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}"
+    req = urllib.request.Request(url, method="GET")
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+
+    blocked = ("embedding", "tts", "image", "audio", "robotics", "computer-use", "veo", "imagen")
+    flash_models, other_models = [], []
+    for m in data.get("models", []):
+        methods = m.get("supportedGenerationMethods", [])
+        name = m.get("name", "").removeprefix("models/")
+        low = name.lower()
+        if "generateContent" not in methods or "gemini" not in low:
+            continue
+        if any(b in low for b in blocked):
+            continue
+        if "flash" in low:
+            flash_models.append(name)
+        else:
+            other_models.append(name)
+    # Ưu tiên bản flash mới nhất (ổn định trước preview)
+    flash_models.sort(key=lambda s: ("preview" in s or "exp" in s, s), reverse=False)
+    stable_flash = sorted([m for m in flash_models if "preview" not in m and "exp" not in m], reverse=True)
+    preview_flash = sorted([m for m in flash_models if "preview" in m or "exp" in m], reverse=True)
+    return stable_flash + preview_flash + sorted(other_models, reverse=True)
+
+
+def _call_gemini_model(model_name: str, prompt: str, api_key: str) -> str:
     url = (
         f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{GEMINI_MODEL}:generateContent?key={api_key}"
+        f"{model_name}:generateContent?key={api_key}"
     )
     payload = {
-        "contents": [{"parts": [{"text": build_llm_prompt(info, user_question)}]}],
+        "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {"temperature": 0.4, "maxOutputTokens": 600},
     }
     req = urllib.request.Request(
@@ -173,22 +201,42 @@ def ask_gemini(info: dict[str, str], user_question: str, api_key: str) -> str:
         headers={"Content-Type": "application/json"},
         method="POST",
     )
+    with urllib.request.urlopen(req, timeout=25) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    candidates = data.get("candidates") or []
+    if not candidates:
+        return "Trợ lý AI không trả về nội dung cho câu hỏi này. Bạn hãy thử đặt câu hỏi khác."
+    parts = candidates[0].get("content", {}).get("parts", [])
+    return "".join(p.get("text", "") for p in parts).strip() or "Không có nội dung phản hồi."
+
+
+def ask_gemini(info: dict[str, str], user_question: str, api_key: str) -> str:
+    prompt = build_llm_prompt(info, user_question)
     try:
-        with urllib.request.urlopen(req, timeout=25) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        candidates = data.get("candidates") or []
-        if not candidates:
-            return "Trợ lý AI không trả về nội dung cho câu hỏi này. Bạn hãy thử đặt câu hỏi khác."
-        parts = candidates[0].get("content", {}).get("parts", [])
-        return "".join(p.get("text", "") for p in parts).strip() or "Không có nội dung phản hồi."
-    except urllib.error.HTTPError as e:
-        if e.code in (400, 403):
-            return "Lỗi xác thực Gemini API Key (400/403). Vui lòng kiểm tra lại khóa `GEMINI_API_KEY` trong Streamlit Secrets."
-        if e.code == 429:
-            return "Gemini API đang tạm hết hạn mức miễn phí theo phút (429). Vui lòng chờ khoảng 30 giây rồi thử lại."
-        return f"Lỗi kết nối Gemini API (mã {e.code})."
-    except Exception as e:
-        return f"Không thể kết nối tới Gemini API lúc này ({type(e).__name__})."
+        candidates = discover_gemini_models(api_key)
+    except Exception:
+        candidates = [GEMINI_MODEL]
+
+    if not candidates:
+        candidates = [GEMINI_MODEL]
+
+    last_code = None
+    for model_name in candidates[:3]:
+        try:
+            return _call_gemini_model(model_name, prompt, api_key)
+        except urllib.error.HTTPError as e:
+            last_code = e.code
+            if e.code in (404, 429):
+                continue
+            if e.code in (400, 403):
+                return "Lỗi xác thực Gemini API Key (400/403). Vui lòng kiểm tra lại khóa `GEMINI_API_KEY` trong Streamlit Secrets."
+            return f"Lỗi kết nối Gemini API (mã {e.code})."
+        except Exception as e:
+            return f"Không thể kết nối tới Gemini API lúc này ({type(e).__name__})."
+
+    if last_code == 429:
+        return "Gemini API đang tạm hết hạn mức miễn phí theo phút (429). Vui lòng chờ khoảng 30 giây rồi thử lại."
+    return f"Lỗi kết nối Gemini API (mã {last_code})."
 
 
 def render_species_card(
